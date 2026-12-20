@@ -24,6 +24,7 @@ import org.elasticsearch.geometry.Geometry;
 import java.io.StringReader;
 import java.time.ZoneId;
 import java.util.*;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static org.dromara.easyes.common.constants.BaseEsConstants.*;
@@ -37,6 +38,20 @@ import static org.dromara.easyes.core.toolkit.FieldUtils.*;
  **/
 @NoArgsConstructor
 public class WrapperProcessor {
+
+    /**
+     * Strict allowlist for Elasticsearch vector field names (supports nested dot-paths).
+     * Prevents Painless script injection and query-DSL JSON injection in KNN/ANN builders.
+     */
+    private static final Pattern SAFE_VECTOR_FIELD_PATTERN =
+            Pattern.compile("^[A-Za-z_][A-Za-z0-9_-]*(\\.[A-Za-z_][A-Za-z0-9_-]*)*$");
+
+    private static String validateVectorField(String column) {
+        if (column == null || column.isEmpty() || !SAFE_VECTOR_FIELD_PATTERN.matcher(column).matches()) {
+            throw new IllegalArgumentException("Invalid vector field name: " + column);
+        }
+        return column;
+    }
 
     /**
      * 构建es查询入参
@@ -1003,6 +1018,7 @@ public class WrapperProcessor {
      * @return 用于Elasticsearch搜索请求的Query对象。
      */
     private static Query buildAnnQuery(String column, float[] queryVec, int k, int numCandidates) {
+        validateVectorField(column);
         if (queryVec == null || queryVec.length == 0) {
             throw new IllegalArgumentException("查询向量(queryVec)不能为空。");
         }
@@ -1014,6 +1030,9 @@ public class WrapperProcessor {
         // 1. 使用StringJoiner安全构建JSON数组字符串（兼容JDK 8）
         StringJoiner sj = new StringJoiner(", ", "[", "]");
         for (float v : queryVec) {
+            if (!Float.isFinite(v)) {
+                throw new IllegalArgumentException("查询向量(queryVec)不能包含 NaN 或 Infinity。");
+            }
             sj.add(String.valueOf(v)); // 直接转字符串，行为等同于Float::toString
         }
         String vectorAsString = sj.toString();
@@ -1051,12 +1070,15 @@ public class WrapperProcessor {
      * @return 用于 script_score 的 Query 对象。
      */
     private static Query buildKnnQueryWithPlugin(String column, float[] queryVec, int k) {
+        validateVectorField(column);
         // Painless 脚本，用于计算余弦相似度。
         // Elasticsearch 的 cosineSimilarity 返回值在 [-1, 1] 之间。
         // ES 的 score 要求为非负数，所以 +1.0 将其范围移动到 [0, 2]。
         // 分数越高，表示相似度越高。
-        String scriptSource = "cosineSimilarity(params.query_vector, doc['" + column + "']) + 1.0";
+        // Pass field name via params to eliminate string interpolation into Painless source.
+        String scriptSource = "cosineSimilarity(params.query_vector, doc[params.field]) + 1.0";
         Map<String, JsonData> params = new HashMap<>();
+        params.put("field", JsonData.of(column));
         params.put("query_vector", JsonData.of(queryVec));
         params.put("k", JsonData.of(k));
 
@@ -1089,6 +1111,7 @@ public class WrapperProcessor {
      * @return 用于 k-NN 插件的 Query 对象。
      */
     private static Query buildAnnQueryWithPlugin(String column, float[] queryVec, int k, int numCandidates) {
+        validateVectorField(column);
         // 构建完整的自定义查询 payload
         Map<String, Object> knnQueryPayload = new LinkedHashMap<>();
         knnQueryPayload.put("field", column);
